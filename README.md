@@ -120,23 +120,58 @@ LogFormat "%h %t \"%r\" %>s %{JA4_STATUS}e %{JA4}e" ja4
 CustomLog ${APACHE_LOG_DIR}/ja4.log ja4
 ```
 
-### ModSecurity v2
+### Working with ModSecurity v2
 
-The variables are available from phase 1. Always add a rule for clients without
-a fingerprint; a rule on `JA4` alone never matches them.
+ModSecurity v2 sees the values as `ENV:JA4`, `ENV:JA4_STATUS` and so on, from
+phase 1. With `JA4VarPrefix TLS_`, the name is `ENV:TLS_JA4`. The rule ids below
+are examples.
+
+Always add a rule for TLS clients without a fingerprint. They have no `JA4`
+variable, so no rule on `JA4` ever matches them:
 
 ```apache
-# A fingerprint you have decided to block
-SecRule ENV:JA4 "@streq t13d1516h2_8daaf6152771_e5627efa2ab1" \
-    "id:10001,phase:1,deny,status:403,log,msg:'Listed JA4 fingerprint'"
-
-# TLS clients without a fingerprint
 SecRule ENV:JA4_STATUS "!@streq ok" \
-    "id:10002,phase:1,pass,log,msg:'No JA4 fingerprint: %{ENV.JA4_STATUS}'"
+    "id:10001,phase:1,pass,log,msg:'No JA4 fingerprint: %{ENV.JA4_STATUS}'"
 ```
 
-The second rule does not match plain HTTP requests, or vhosts with the engine
-off, because they have no `JA4_STATUS` at all.
+This rule does not match plain HTTP requests, or vhosts with the engine off,
+because they have no `JA4_STATUS` at all.
+
+Block one fingerprint:
+
+```apache
+SecRule ENV:JA4 "@streq t13d1516h2_8daaf6152771_e5627efa2ab1" \
+    "id:10002,phase:1,deny,status:403,log,msg:'Listed JA4 fingerprint'"
+```
+
+Block a list of them. `ja4-deny.data` is next to the rule file and has one
+fingerprint per line; lines starting with `#` are comments. Reload httpd after
+changing it:
+
+```apache
+SecRule ENV:JA4 "@pmFromFile ja4-deny.data" \
+    "id:10003,phase:1,deny,status:403,log,msg:'Listed JA4: %{ENV.JA4}'"
+```
+
+Compare the fingerprint with what the client says about itself. Browsers offer
+ALPN, so `00` in its place does not fit a browser's `User-Agent`:
+
+```apache
+SecRule REQUEST_HEADERS:User-Agent "@rx (?:Chrome|Firefox)/" \
+    "id:10004,phase:1,pass,log,msg:'Browser without ALPN: %{ENV.JA4}',chain"
+    SecRule ENV:JA4 "@rx ^t[0-9s][0-9][di][0-9]{4}00_"
+```
+
+Before you block anything:
+
+- Log first, and look at who matches. A fingerprint identifies client software,
+  not a user: blocking the one of a common browser or of a package manager
+  blocks everybody who uses it.
+- A client can imitate the fingerprint of another one. A match is a hint, best
+  combined with others.
+- Behind a proxy or CDN that terminates TLS, the fingerprint is that of the
+  proxy. Likewise, a TLS-inspecting proxy on the client's side hides the
+  browser, and the last rule may match it.
 
 ## Limits
 
@@ -160,6 +195,7 @@ off, because they have no `JA4_STATUS` at all.
 make check          # parser, with ASan and UBSan
 make fuzz           # libFuzzer, needs clang; FUZZ_TIME=60 (seconds)
 make integration    # private httpd instances on loopback
+make cppcheck       # static analysis, needs cppcheck
 ```
 
 `make integration` must not run as root. It needs Python 3, the `openssl`
@@ -168,9 +204,8 @@ cannot run are reported as skipped, with the reason.
 
 ## Security reports
 
-Please do not open a public issue for a vulnerability.
-
-**TODO (maintainer): add the private channel for security reports here.**
+Please do not open a public issue for a vulnerability. If you found anything,
+please send it to modsecurity@digitalwave.hu.
 
 ## Author and licence
 

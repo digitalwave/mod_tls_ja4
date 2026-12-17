@@ -8,14 +8,31 @@ on:
 permissions:
   contents: read
 jobs:
+  cppcheck:
+    runs-on: ubuntu-latest
+    # a stable release: new cppcheck versions bring new warnings
+    container: debian:13
+    steps:
+      - name: Install packages
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends apache2-dev cppcheck \
+            make ca-certificates git
+      - uses: actions/checkout@v4
+      - run: make cppcheck
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         # sid follows the latest httpd 2.4.x
         image: ["debian:12", "debian:13", "debian:sid", "ubuntu:24.04"]
-    container: ${{ matrix.image }}
+    container:
+      image: ${{ matrix.image }}
+      # A precaution: Docker's default profile forbids "setarch -R", see NOASLR
+      # in the Makefile.
+      options: --security-opt seccomp=unconfined
     steps:
       - name: Install packages
         run: |

@@ -295,7 +295,9 @@ static ja4_req *req_of(request_rec *r)
                                 : NULL;
 
         req = apr_pcalloc(r->pool, sizeof(*req));
+        /* In httpd, apr_pcalloc() does not return NULL: it aborts. */
         if (prev) {
+            /* cppcheck-suppress nullPointerRedundantCheck */
             req->tls = prev->tls;
         }
         else {
@@ -303,6 +305,7 @@ static ja4_req *req_of(request_rec *r)
              * object, which does not live as long as the connection. */
             ja4_conn *conn = conn_of(r);
 
+            /* cppcheck-suppress nullPointerRedundantCheck */
             req->tls = (conn && conn->tls) || ap_ssl_conn_is_ssl(r->connection);
         }
         ap_set_module_config(r->request_config, &tls_ja4_module, req);

@@ -10,6 +10,7 @@ CONFIG = $(wildcard config.mk)
 APXS      ?= apxs
 CLANG     ?= clang
 PYTHON    ?= python3
+CPPCHECK  ?= cppcheck
 WARN      ?= -Wall -Wextra
 BUILD     ?= build
 FUZZ_TIME ?= 60
@@ -43,20 +44,21 @@ install: mod_tls_ja4.la
 $(BUILD):
 	mkdir -p $@
 
+# ASan of older compilers (gcc 12 and clang 14 in Debian 12) fails at random
+# during startup if the kernel randomises addresses strongly, and may then print
+# "AddressSanitizer:DEADLYSIGNAL" forever. Turn that off where allowed.
+NOASLR = $(shell setarch -R true 2>/dev/null && echo setarch -R)
+
 $(BUILD)/test_parser: tests/test_parser.c ja4_parser.c ja4_parser.h $(CONFIG) | $(BUILD)
 	$(CC) $(WARN) $(SAN) $(CPPFLAGS) $(LDFLAGS) -Wl,--wrap=malloc -Wl,--wrap=EVP_DigestFinal_ex \
 	  -o $@ tests/test_parser.c ja4_parser.c -lcrypto
 
 check: $(BUILD)/test_parser
-	$(BUILD)/test_parser
+	$(NOASLR) $(BUILD)/test_parser
 
 $(BUILD)/fuzz_parser: tests/fuzz_parser.c ja4_parser.c ja4_parser.h $(CONFIG) | $(BUILD)
 	$(CLANG) $(WARN) $(SAN) $(CPPFLAGS) $(LDFLAGS) -fsanitize=fuzzer -o $@ tests/fuzz_parser.c \
 	  ja4_parser.c -lcrypto
-
-# ASan of older clang versions (Debian 12) crashes at random during startup if
-# the kernel randomises addresses strongly, so turn that off where allowed.
-NOASLR = $(shell setarch -R true 2>/dev/null && echo setarch -R)
 
 fuzz: $(BUILD)/fuzz_parser
 	mkdir -p $(BUILD)/corpus $(BUILD)/seeds
@@ -88,9 +90,24 @@ integration-asan: integration $(BUILD)/mod_tls_ja4_asan.so
 	APXS=$(APXS) BUILD=$(BUILD) \
 	  MODULE=$(CURDIR)/$(BUILD)/mod_tls_ja4_asan.so \
 	  HTTPD_PRELOAD="$$($(CC) -print-file-name=libasan.so) $$($(CC) -print-file-name=libubsan.so)" \
-	  $(PYTHON) tests/integration.py -v
+	  $(NOASLR) $(PYTHON) tests/integration.py -v
 
 test: check integration
+
+# Static analysis, with httpd's headers but not the system's: APR's headers need
+# AF_UNIX from there, and stop with #error without it. varFuncNullUB: NULL at
+# the end of apr_pstrcat() is fine, POSIX defines it as a pointer.
+# cppcheck before 2.11 (Debian 12) does not know --check-level.
+CHECK_LEVEL = $(shell $(CPPCHECK) --check-level=exhaustive --version \
+                >/dev/null 2>&1 && echo --check-level=exhaustive)
+
+cppcheck:
+	$(CPPCHECK) --enable=warning,performance,portability \
+	  $(CHECK_LEVEL) --std=c11 --library=posix,openssl \
+	  --inline-suppr --suppress=varFuncNullUB --error-exitcode=1 \
+	  -DAF_UNIX=1 $(shell $(APXS) -q EXTRA_CPPFLAGS) \
+	  -I$(shell $(APXS) -q INCLUDEDIR) -I$(shell $(APXS) -q APR_INCLUDEDIR) \
+	  -I$(shell $(APXS) -q APU_INCLUDEDIR) $(SRC) $(wildcard tests/*.c)
 
 clean:
 	rm -rf $(BUILD) .libs *.o *.lo *.la *.slo tests/__pycache__
@@ -99,4 +116,5 @@ clean:
 distclean: clean
 	rm -f config.mk config.log config.status
 
-.PHONY: all install check fuzz integration integration-asan test clean distclean
+.PHONY: all install check fuzz integration integration-asan test cppcheck \
+        clean distclean

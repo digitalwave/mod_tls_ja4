@@ -55,7 +55,7 @@ static int pre_handshake(conn_rec *c, SSL *ssl, int is_proxy)
         SSL_set_msg_callback(ssl, other_callback);
     }
     else if (mode_is(c, "arg")) {
-        SSL_set_msg_callback_arg(ssl, (void *)1);
+        SSL_set_msg_callback_arg(ssl, &ja4_test_module);
     }
     ap_set_module_config(c->conn_config, &ja4_test_module, ssl);
     return DECLINED;

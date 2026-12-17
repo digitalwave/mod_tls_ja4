@@ -6,7 +6,8 @@ ModSecurity rules and for applications. On request, it also exports the cipher
 suite in use.
 
 This is an independent project. It is not affiliated with, endorsed by or
-sponsored by FoxIO. JA4 is a trademark of FoxIO.
+sponsored by FoxIO. JA4 is a trademark of FoxIO. There is a sister module for
+nginx: [ngx_http_ja4](https://github.com/digitalwave/ngx_http_ja4).
 
 ## What it covers
 

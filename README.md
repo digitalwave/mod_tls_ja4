@@ -132,8 +132,9 @@ log shows the new one. Later requests on the connection get the new one.
 
 ```apache
 JA4Engine On
-LogFormat "%h %t \"%r\" %>s %{JA4_STATUS}e %{JA4}e" ja4
-CustomLog ${APACHE_LOG_DIR}/ja4.log ja4
+JA4ExportCipher On
+LogFormat "%v %h %t \"%r\" %>s %{JA4_STATUS}e %{JA4}e %{JA4_CIPHER}e %{SSL_CIPHER}x" ja4
+GlobalLog ${APACHE_LOG_DIR}/ja4.log ja4
 ```
 
 ### Working with ModSecurity v2

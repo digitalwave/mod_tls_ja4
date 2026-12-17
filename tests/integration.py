@@ -49,7 +49,7 @@ def httpd_env():
     return dict(os.environ, LD_PRELOAD=PRELOAD, ASAN_OPTIONS="detect_leaks=0")
 
 FAULT_MODULE = os.path.join(BUILD, "mod_tls_ja4_fault.so")
-NAMES = ("JA4_STATUS", "JA4", "JA4_RAW", "JA4_RAW_OVERSIZE")
+NAMES = ("JA4_STATUS", "JA4", "JA4_RAW", "JA4_RAW_OVERSIZE", "JA4_CIPHER")
 PREFIXES = ("", "B_")
 TMP = tempfile.mkdtemp(prefix="ja4test-")
 KEY, CERT = os.path.join(TMP, "key.pem"), os.path.join(TMP, "cert.pem")
@@ -99,8 +99,8 @@ def load(name, optional=False):
     return "LoadModule %s_module %s/mod_%s.so\n" % (name, MODDIR, name)
 
 
-def log_format():
-    fields = ["status=%<s"]
+def log_format(mod_ssl):
+    fields = ["status=%<s"] + ["cipher=%{SSL_CIPHER}x"] * mod_ssl
     for which in "<>":
         for p in PREFIXES:
             for n in NAMES:
@@ -137,7 +137,7 @@ class Httpd:
             f.write("LoadModule ja4_test_module %s/mod_ja4_test.so\n" % BUILD)
             f.write("ErrorLog %s\nLogLevel warn tls_ja4:trace1\n" % self.errors)
             f.write('LogFormat "%s" ja4\nCustomLog %s ja4\n'
-                    % (log_format(), self.access))
+                    % (log_format(mod_ssl), self.access))
             f.write("DocumentRoot %s/htdocs\nStartServers 1\nServerLimit 2\n"
                     "ThreadsPerChild 25\nMaxRequestWorkers 50\n"
                     "ThreadLimit 25\n"
@@ -205,7 +205,8 @@ class Httpd:
             if os.path.exists(self.access):
                 with open(self.access) as f:
                     f.seek(offset)
-                    lines = f.read().splitlines()
+                    # the last line may be incomplete
+                    lines = f.read().split("\n")[:-1]
             if len(lines) >= n or time.time() > end:
                 break
             time.sleep(0.05)
@@ -939,7 +940,8 @@ class Single(Base):
         self.assertNotRegex(httpd.error_text(), "exit signal|Segmentation")
 
     def test_invalid_config(self):
-        bad = ["JA4Engine maybe", "JA4ExportRaw 1", "JA4VarPrefix a-b",
+        bad = ["JA4Engine maybe", "JA4ExportRaw 1", "JA4ExportCipher 1",
+               "JA4VarPrefix a-b",
                "JA4VarPrefix " + "x" * 33, "JA4VarPrefix",
                "JA4VarPrefix a b", "JA4VarPrefix HTTP_",
                "JA4VarPrefix http_x", "JA4MaxHelloSize 0",
@@ -1025,6 +1027,313 @@ class Single(Base):
                                           ("b.test", "a.test", 406)):
                     s = self.conn(port, sni)
                     self.assertEqual(talk(s, get(host=host))[0], status)
+
+
+class Cipher(Base):
+    """JA4ExportCipher. The other classes do not set it, and check all
+    variables, so they cover the default."""
+
+    OLD, NEW = "ECDHE-RSA-AES256-GCM-SHA384", "ECDHE-RSA-AES128-GCM-SHA256"
+
+    @classmethod
+    def setUpClass(cls):
+        p = cls.p = {n: free_port() for n in
+                     ("main", "errdoc", "http", "before", "forget", "gone")}
+        errdoc = "".join("ErrorDocument %d /dump\n" % c for c in (400, 403, 417))
+        tls = ("SSLEngine on\nProtocols h2 http/1.1\n"
+               "H2Upgrade on\n"
+               "SSLCipherSuite %s:%s\nSSLHonorCipherOrder on\n"
+               % (cls.OLD, cls.NEW))
+
+        def vh(port, name, body):
+            return ("<VirtualHost 127.0.0.1:%d>\nServerName %s\n%s\n"
+                    "</VirtualHost>\n" % (p[port], name, body))
+
+        conf = "".join("Listen 127.0.0.1:%d\n" % x for x in p.values())
+        conf += "JA4Engine On\nJA4ExportCipher On\n"
+        for port, body in (("main", tls), ("errdoc", tls + errdoc)):
+            conf += vh(port, "a.test", body + "".join(
+                "<Location %s>\nSetHandler %s\nSSLCipherSuite %s\n"
+                "</Location>\n" % (path, handler, cls.NEW)
+                for path, handler in (("/reneg", "ja4-dump"),
+                                      ("/reneg-redir", "ja4-redirect"),
+                                      ("/reneg-denied", "ja4-dump")))
+                + "<Location /reneg-denied>\nRequire all denied\n</Location>\n")
+            conf += vh(port, "b.test", body + "JA4VarPrefix B_")
+            conf += vh(port, "nocipher.test", body + "JA4ExportCipher Off")
+            conf += vh(port, "off.test", body + "JA4Engine Off")
+        conf += vh("http", "a.test", "")
+        for mode in ("before", "forget", "gone"):
+            conf += vh(mode, "a.test", tls + "JA4TestReplace " + mode)
+        cls.httpd = Httpd(conf)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.httpd.stop()
+
+    def one(self, port="main", sni="a.test", data=None, ctx=None, status=200):
+        """Returns the relay, the dump, the log entry, the client's cipher."""
+        relay = self.relay(self.p[port])
+        s = self.conn(relay.port, sni, ctx)
+        off = self.httpd.log_size()
+        got, body = talk(s, data or get())
+        self.assertEqual(got, status)
+        e, = self.httpd.log_since(off)
+        self.assertEqual(e["cipher"], s.cipher()[0])
+        return relay, parse_dump(body), e, s.cipher()[0]
+
+    def want(self, relay, cipher, prefix=""):
+        return dict(self.expect(relay, raw=False, prefix=prefix),
+                    **{prefix + "JA4_CIPHER": cipher})
+
+    def test_versions(self):
+        for version in (TLS12, TLS13):
+            with self.subTest(version=version):
+                relay, d, e, cipher = self.one(ctx=client_context(version))
+                if version == TLS12:
+                    self.assertEqual(cipher, self.OLD)
+                self.check(d, self.want(relay, cipher))
+                self.check(e, self.want(relay, cipher), "<env:", "<note:")
+
+    def test_http2(self):
+        """The test module returns another value to lookups from the threads
+        of HTTP/2 streams, so this also checks that there are none."""
+        curl = shutil.which("curl")
+        if not curl or "HTTP2" not in subprocess.run(
+                [curl, "-V"], capture_output=True, text=True).stdout:
+            self.skipTest("no curl with HTTP/2")
+        for version in ("1.2", "1.3"):
+            with self.subTest(version=version):
+                relay = self.relay(self.p["main"])
+                off = self.httpd.log_size()
+                out = [os.path.join(TMP, "h2c-%s-%d" % (version, i))
+                       for i in range(3)]
+                r = subprocess.run(
+                    [curl, "-sk", "--http2", "--parallel", "--tls-max",
+                     version, "--resolve",
+                     "a.test:%d:127.0.0.1" % relay.port,
+                     "-w", "%{http_version} "]
+                    + [x for o in out for x in
+                       ("-o", o, "https://a.test:%d/dump?sleep" % relay.port)],
+                    capture_output=True, text=True, timeout=30)
+                self.assertEqual(r.stdout.split(), ["2"] * 3)
+                self.assertEqual(len(relay.conns), 1)
+                entries = self.httpd.log_since(off, 3)
+                cipher = entries[0]["cipher"]
+                self.assertEqual(cipher.startswith("TLS_"), version == "1.3")
+                for o in out:
+                    self.check(parse_dump(read(o)), self.want(relay, cipher))
+                for e in entries:
+                    self.check(e, self.want(relay, cipher), "<env:", "<note:")
+
+    def test_vhosts(self):
+        for sni in ("a.test", "b.test"):
+            for host in ("a.test", "b.test", "nocipher.test", "off.test"):
+                with self.subTest(sni=sni, host=host):
+                    relay, d, _, cipher = self.one(sni=sni, data=get(host=host))
+                    want = self.want(relay, cipher,
+                                     "B_" if host == "b.test" else "")
+                    if host == "nocipher.test":
+                        want = self.expect(relay, raw=False)
+                    elif host == "off.test":
+                        want = {}
+                    self.check(d, want)
+
+    def test_enabled_in_one_vhost(self):
+        port = free_port()
+        vh = ("<VirtualHost 127.0.0.1:%d>\nServerName %%s\nSSLEngine on\n%%s\n"
+              "</VirtualHost>\n" % port)
+        httpd = Httpd("Listen 127.0.0.1:%d\nProtocols h2 http/1.1\n"
+                      "JA4Engine On\n" % port
+                      + vh % ("a.test", "")
+                      + vh % ("b.test", "JA4ExportCipher On"))
+        self.addCleanup(httpd.stop)
+        off = httpd.log_size()
+        s = self.conn(port)
+        self.assertNotIn("env:JA4_CIPHER", parse_dump(talk(s, get())[1]))
+        d = parse_dump(talk(s, get(host="b.test"))[1])
+        self.assertEqual(d["env:JA4_CIPHER"], s.cipher()[0])
+        curl = shutil.which("curl")
+        if not curl or "HTTP2" not in subprocess.run(
+                [curl, "-V"], capture_output=True, text=True).stdout:
+            self.skipTest("no curl with HTTP/2")
+        self.assertEqual(len(httpd.log_since(off, 2)), 2)
+        off = httpd.log_size()
+        r = subprocess.run([curl, "-sk", "--http2", "--resolve",
+                            "b.test:%d:127.0.0.1" % port,
+                            "-w", "version=%{http_version}",
+                            "https://b.test:%d/dump" % port],
+                           capture_output=True, text=True, timeout=20)
+        self.assertEqual(parse_dump(r.stdout)["version"], "2")
+        e, = httpd.log_since(off)
+        self.assertEqual(parse_dump(r.stdout)["env:JA4_CIPHER"], e["cipher"])
+
+    def test_refused(self):
+        bad, expect = "BAD\r\n\r\n", "Expect: x\r\n"
+        for port in ("main", "errdoc"):
+            for sni, data, status, prefix in (
+                    ("a.test", bad, 400, ""),
+                    ("b.test", bad, 400, "B_"),
+                    ("a.test", get(extra=expect), 417, ""),
+                    ("a.test", get(host="b.test", extra=expect), 417, "B_"),
+                    ("off.test", get(host="b.test", extra=expect), 417, "B_"),
+                    ("b.test", get(host="off.test", extra=expect), 417, None)):
+                with self.subTest(port=port, sni=sni, data=data):
+                    relay, d, e, cipher = self.one(port, sni, data,
+                                                   status=status)
+                    want = {} if prefix is None else \
+                        self.want(relay, cipher, prefix)
+                    self.check(e, want, "<env:", "<note:")
+                    self.check(e, want, ">env:", ">note:")
+                    if port == "errdoc":
+                        self.check(d, want)
+                        self.assertEqual({k[13:]: v for k, v in d.items()
+                                          if k.startswith("env:REDIRECT_")},
+                                         want)
+
+    def test_without_fingerprint(self):
+        for port in ("before", "forget"):
+            with self.subTest(port):
+                _, d, _, cipher = self.one(port)
+                self.check(d, {"JA4_STATUS": "missing", "JA4_CIPHER": cipher})
+        port = free_port()
+        httpd = Httpd("Listen 127.0.0.1:%d\nJA4Engine On\nJA4ExportCipher On\n"
+                      "JA4MaxHelloSize 512\nSSLEngine on\n" % port)
+        self.addCleanup(httpd.stop)
+        s = self.conn(port, ctx=client_context(
+            alpn=["p%03d" % i * 10 for i in range(40)] + ["http/1.1"]))
+        self.check(parse_dump(talk(s, get())[1]),
+                   {"JA4_STATUS": "oversize", "JA4_CIPHER": s.cipher()[0]})
+
+    def test_http2_without_connection_state(self):
+        """A stream must not ask mod_ssl, so it has no cipher."""
+        curl = shutil.which("curl")
+        if not curl or "HTTP2" not in subprocess.run(
+                [curl, "-V"], capture_output=True, text=True).stdout:
+            self.skipTest("no curl with HTTP/2")
+        r = subprocess.run([curl, "-sk", "--http2", "-w",
+                            "version=%{http_version}",
+                            "https://127.0.0.1:%d/dump" % self.p["forget"]],
+                           capture_output=True, text=True, timeout=20)
+        d = parse_dump(r.stdout)
+        self.assertEqual(d["version"], "2")
+        self.check(d, {"JA4_STATUS": "missing"})
+
+    def test_lookup_fails_later(self):
+        """mod_ssl has freed its SSL object already: the copy remains"""
+        relay, d, _, cipher = self.one("gone")
+        self.check(d, self.want(relay, cipher))
+
+    def test_plain_http(self):
+        off = self.httpd.log_size()
+        for port, status in (("http", 200), ("main", 400)):
+            s = socket.create_connection(("127.0.0.1", self.p[port]), 10)
+            self.addCleanup(s.close)
+            self.assertEqual(talk(s, get(extra="JA4_CIPHER: x\r\n"))[0], status)
+        for e in self.httpd.log_since(off, 2):
+            self.check(e, {}, "<env:", "<note:")
+
+    def test_renegotiation(self):
+        relay = self.relay(self.p["main"])
+        s = self.conn(relay.port, ctx=client_context(TLS12))
+        off = self.httpd.log_size()
+        dumps = [parse_dump(talk(s, get(path))[1])
+                 for path in ("/dump", "/reneg", "/dump")]
+        entries = self.httpd.log_since(off, 3)
+        self.assertEqual([e["cipher"] for e in entries],
+                         [self.OLD, self.NEW, self.NEW])
+        # read before the renegotiation that the second request causes
+        for d, cipher in zip(dumps, (self.OLD, self.OLD, self.NEW)):
+            self.check(d, self.want(relay, cipher))
+
+        # after an internal redirect, the new one
+        s = self.conn(self.p["main"], ctx=client_context(TLS12))
+        d = parse_dump(talk(s, get("/reneg-redir"))[1])
+        self.assertEqual(d["env:REDIRECT_JA4_CIPHER"], self.OLD)
+        self.assertEqual(d["env:JA4_CIPHER"], self.NEW)
+        self.assertEqual(d["note:JA4_CIPHER"], self.NEW)
+
+        # refused after the renegotiation, without getting to a handler
+        s = self.conn(self.p["main"], ctx=client_context(TLS12))
+        self.assertEqual(talk(s, get("/reneg-denied"))[0], 403)
+        self.assertEqual(s.cipher()[0], self.NEW)
+        d = parse_dump(talk(s, get())[1])
+        self.assertEqual(d["env:JA4_CIPHER"], self.NEW)
+
+        # the same with an ErrorDocument
+        s = self.conn(self.p["errdoc"], ctx=client_context(TLS12))
+        status, body = talk(s, get("/reneg-denied"))
+        self.assertEqual(status, 403)
+        d = parse_dump(body)
+        self.assertEqual(d["env:REDIRECT_JA4_CIPHER"], self.OLD)
+        self.assertEqual(d["env:JA4_CIPHER"], self.NEW)
+
+    def test_renegotiation_before_http2_upgrade(self):
+        upgrade = ("Connection: Upgrade, HTTP2-Settings\r\n"
+                   "Upgrade: h2\r\nHTTP2-Settings: AAMAAABk\r\n")
+        # with empty SETTINGS
+        preface = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" + b"\0\0\0\4\0\0\0\0\0"
+        s = self.conn(self.p["main"], ctx=client_context(TLS12))
+        s.sendall(get("/reneg", extra=upgrade).encode())
+        self.read_101(s)
+        s.sendall(preface)                  # the request is now stream 1
+        self.assertEqual(self.h2_cipher(s), self.NEW)
+        self.assertEqual(s.cipher()[0], self.NEW)
+
+        # "OPTIONS *" switches before any handler runs. Neither it nor the SNI
+        # vhost exports the cipher, but a later stream does.
+        s = self.conn(self.p["main"], "nocipher.test", client_context(TLS12))
+        self.assertEqual(talk(s, get("/reneg-denied"))[0], 403)
+        # HPACK: GET, https, /dump, a.test
+        block = b"\x82\x87\x04\x05/dump\x01\x06a.test"
+        # All at once: httpd closes an upgraded connection as soon as it has
+        # nothing to do, which may be before we get to send stream 3.
+        s.sendall(("OPTIONS * HTTP/1.1\r\nHost: nocipher.test\r\n%s\r\n"
+                   % upgrade).encode() + preface
+                  + len(block).to_bytes(3, "big") + b"\1\5\0\0\0\3" + block)
+        self.read_101(s)
+        self.assertEqual(self.h2_cipher(s), self.NEW)
+
+    def read_101(self, s):
+        head = b""
+        while b"\r\n\r\n" not in head:
+            data = s.recv(1)
+            self.assertTrue(data, head)
+            head += data
+        self.assertIn(b" 101 ", head.splitlines()[0])
+
+    def h2_cipher(self, s):
+        """From the dump in the DATA frames. Not from the log: httpd may write
+        the entry of a stream only when the connection ends."""
+        data = b""
+        while True:
+            m = re.search(rb"env:JA4_CIPHER=(.*)\n", data)
+            if m:
+                return m.group(1).decode()
+            more = s.recv(65536)
+            self.assertTrue(more, data)
+            data += more
+
+    def test_modsecurity_phase1(self):
+        if not have_module("security2"):
+            self.skipTest("ModSecurity v2 is not installed")
+        ours = "LoadModule tls_ja4_module %s\n" % MODULE
+        theirs = load("unique_id") + load("security2")
+        for order in (ours + theirs, theirs + ours):
+            with self.subTest(first=order.split()[1]):
+                port = free_port()
+                httpd = Httpd(
+                    "Listen 127.0.0.1:%d\nJA4Engine On\nJA4ExportCipher On\n"
+                    "SSLEngine on\nSSLCipherSuite %s\n"
+                    "SecRuleEngine On\nSecAuditEngine Off\nSecDataDir %s\n"
+                    "SecTmpDir %s\n"
+                    'SecRule ENV:JA4_CIPHER "@streq %s" '
+                    '"id:1,phase:1,deny,status:403"\n'
+                    % (port, self.OLD, TMP, TMP, self.OLD), first=order)
+                self.addCleanup(httpd.stop)
+                for version, status in ((TLS12, 403), (TLS13, 200)):
+                    s = self.conn(port, ctx=client_context(version))
+                    self.assertEqual(talk(s, get())[0], status)
 
 
 if __name__ == "__main__":

@@ -24,10 +24,11 @@ checked on the way.
   the connection pool; current 2.4.x always does it in that cleanup. Cleanups
   run before the pool's memory is released, so the callback cannot see freed
   connection state.
-- Newer httpd sources defer freeing the `SSL`, with a comment that HTTP/2
-  worker threads may still read it. No such path was found for this module in
-  2.4.58, but as a precaution the request hooks never touch the `SSL`:
-  everything they need is copied to the connection state first.
+- HTTP/2 streams run in worker threads. httpd 2.4.58 frees the `SSL` as soon as
+  I/O on the connection fails, even if such threads are still running; current
+  2.4.x defers that to the pool cleanup for this reason. So the request hooks do
+  not touch the `SSL`: what they need is copied to the connection state first.
+  The one exception is described under "Cipher".
 
 ## Decisions
 
@@ -44,6 +45,21 @@ response, where `insert_error_filter` runs the same idempotent step, or an
 `ErrorDocument`, where `post_read_request` of the redirected request corrects
 the original one first, including the `REDIRECT_` copies httpd made. Both come
 before the log entry, so no `log_transaction` hook is needed.
+
+**Cipher.** `JA4_CIPHER` comes from `ap_ssl_var_lookup()`, httpd's public
+interface to `mod_ssl`, which reads the `SSL`. The first lookup is after the
+handshake, in `process_connection`, and its result is kept with the connection.
+Requests of HTTP/1.x run in the thread of the connection, where the lookup is
+safe. They all repeat it, whatever their vhost exports, because a renegotiation
+may have changed the cipher, and update the copy. HTTP/2 streams only read the
+copy: `mod_ssl` refuses to renegotiate for them, so it stays current. With
+`H2Upgrade On`, an HTTP/1.1 request can renegotiate and then switch to HTTP/2,
+so a handler hook updates the copy once more before httpd's own handler does the
+switch. For `OPTIONS *`, httpd switches earlier, but also before any
+renegotiation of that request. If there is no connection state at all, an
+HTTP/1.x request looks the cipher up itself, and a stream gets no `JA4_CIPHER`.
+Neither is expected to happen, because `pre_handshake` creates the state for
+every incoming TLS connection.
 
 **Was a vhost chosen?** For a refused request whose `r->server` is still the
 default vhost, httpd has no flag for this. Two signs are used:

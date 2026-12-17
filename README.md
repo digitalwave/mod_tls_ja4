@@ -2,7 +2,8 @@
 
 An Apache httpd module that computes the JA4 fingerprint of TLS clients and
 exports it as environment variables and request notes, for logging, for
-ModSecurity rules and for applications.
+ModSecurity rules and for applications. On request, it also exports the cipher
+suite in use.
 
 This is an independent project. It is not affiliated with, endorsed by or
 sponsored by FoxIO. JA4 is a trademark of FoxIO.
@@ -71,6 +72,7 @@ LoadModule tls_ja4_module /usr/lib/apache2/modules/mod_tls_ja4.so
 |---|---|---|---|
 | `JA4Engine On\|Off` | server, vhost | `Off` | Export the variables for requests of this vhost |
 | `JA4ExportRaw On\|Off` | server, vhost | `Off` | Also export the raw fingerprint |
+| `JA4ExportCipher On\|Off` | server, vhost | `Off` | Also export the negotiated cipher suite. Needs `JA4Engine On` |
 | `JA4VarPrefix string` | server, vhost | empty | Put before every variable and note name; up to 32 characters from `[A-Za-z0-9_]`, not starting with `HTTP_`, which is reserved for request headers. `""` removes an inherited prefix |
 | `JA4MaxHelloSize bytes` | global | 16384 | Larger ClientHellos are not analysed; 512 to 131072 |
 | `JA4MaxRawSize bytes` | global | 4096 | Longer raw fingerprints are not exported; 128 to 65536 |
@@ -90,6 +92,7 @@ in front if there is one.
 | `JA4` | the status is `ok` |
 | `JA4_RAW` | the status is `ok`, raw export is on and the size limit is met |
 | `JA4_RAW_OVERSIZE` = `1` | raw export is on, but the limit was exceeded; the status stays `ok` |
+| `JA4_CIPHER` | cipher export is on, whatever the status |
 
 | `JA4_STATUS` | Meaning |
 |---|---|
@@ -102,15 +105,28 @@ A TLS request without `JA4` always has a status other than `ok`. Plain HTTP
 requests get none of these variables. No value is ever taken from a request
 header.
 
-The values come from the first ClientHello of the connection and are the same
-for all its requests. They are also present on requests that httpd refuses while
-reading them. Until httpd knows the vhost of a request, the settings of the
-vhost chosen by SNI apply. A request without a `Host`, or with one that matches
-no vhost, belongs to the default vhost (the first one for that address and port),
-whatever the SNI said. Clients can choose to end up there, so enable the engine
-in the default vhost as well. After an internal redirect or an `ErrorDocument`,
-httpd also adds copies with `REDIRECT_` in front to the environment.
-Subrequests inherit the environment, but not the notes.
+The values, except `JA4_CIPHER`, come from the first ClientHello of the
+connection and are the same for all its requests. They are also present on
+requests that httpd refuses while reading them. Until httpd knows the vhost of a
+request, the settings of the vhost chosen by SNI apply. A request without a
+`Host`, or with one that matches no vhost, belongs to the default vhost (the
+first one for that address and port), whatever the SNI said. Clients can choose
+to end up there, so enable the engine in the default vhost as well. After an
+internal redirect or an `ErrorDocument`, httpd also adds copies with `REDIRECT_`
+in front to the environment. Subrequests inherit the environment, but not the
+notes.
+
+### Cipher suite
+
+`JA4_CIPHER` is not part of JA4: it is what client and server agreed on, not what
+the client offered. The value is that of `mod_ssl`'s `SSL_CIPHER`, for example
+`ECDHE-RSA-AES256-GCM-SHA384` or `TLS_AES_256_GCM_SHA384`. It is there because
+`mod_ssl` sets its own variable too late for ModSecurity phase 1.
+
+The value is read at the start of each request. A per-directory `SSLCipherSuite`
+can make a TLS 1.2 connection renegotiate after that. The variable, and so
+ModSecurity phase 1, then still has the old cipher, while `%{SSL_CIPHER}x` in the
+log shows the new one. Later requests on the connection get the new one.
 
 ### Log
 
@@ -162,6 +178,14 @@ SecRule REQUEST_HEADERS:User-Agent "@rx (?:Chrome|Firefox)/" \
     SecRule ENV:JA4 "@rx ^t[0-9s][0-9][di][0-9]{4}00_"
 ```
 
+Log clients that use RSA key exchange, which has no forward secrecy. This needs
+`JA4ExportCipher On`, and a server that still accepts such ciphers:
+
+```apache
+SecRule ENV:JA4_CIPHER "@rx ^(?:AES|ARIA|CAMELLIA)" \
+    "id:10005,phase:1,pass,log,msg:'RSA key exchange: %{ENV.JA4_CIPHER}'"
+```
+
 Before you block anything:
 
 - Log first, and look at who matches. A fingerprint identifies client software,
@@ -171,7 +195,7 @@ Before you block anything:
   combined with others.
 - Behind a proxy or CDN that terminates TLS, the fingerprint is that of the
   proxy. Likewise, a TLS-inspecting proxy on the client's side hides the
-  browser, and the last rule may match it.
+  browser, and the rule with `User-Agent` may match it.
 
 ## Limits
 

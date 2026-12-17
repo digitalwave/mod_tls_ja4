@@ -12,6 +12,7 @@
 #include "http_core.h"
 #include "http_protocol.h"
 #include "http_request.h"
+#include "http_ssl.h"
 #include "apr_optional_hooks.h"
 #include "apr_strings.h"
 
@@ -57,6 +58,13 @@ static int pre_handshake(conn_rec *c, SSL *ssl, int is_proxy)
     else if (mode_is(c, "arg")) {
         SSL_set_msg_callback_arg(ssl, &ja4_test_module);
     }
+    else if (mode_is(c, "forget")) {
+        module *m = ap_find_linked_module("mod_tls_ja4.c");
+
+        if (m) {
+            ap_set_module_config(c->conn_config, m, NULL);
+        }
+    }
     ap_set_module_config(c->conn_config, &ja4_test_module, ssl);
     return DECLINED;
 }
@@ -69,6 +77,24 @@ static int process_connection(conn_rec *c)
         SSL_set_msg_callback(ssl, other_callback);
     }
     return DECLINED;
+}
+
+/* Only modules get here: mod_ssl's own %{SSL_CIPHER}x does not. */
+static const char *ssl_var_lookup(apr_pool_t *p, server_rec *s, conn_rec *c,
+                                  request_rec *r, const char *name)
+{
+    (void)p;
+    (void)s;
+    if (!c || strcmp(name, "SSL_CIPHER")) {
+        return NULL;
+    }
+    if (c->master || (r && r->connection->master)) {
+        return "lookup in the thread of an HTTP/2 stream";
+    }
+    if (r && mode_is(c, "gone")) {
+        return "";              /* as if mod_ssl had freed its SSL object */
+    }
+    return NULL;
 }
 
 static void dump(request_rec *r, const char *kind, apr_table_t *t)
@@ -125,7 +151,7 @@ static const char *set_replace(cmd_parms *cmd, void *dummy, const char *arg)
 
 static const command_rec cmds[] = {
     AP_INIT_TAKE1("JA4TestReplace", set_replace, NULL, RSRC_CONF,
-                  "before, after or arg"),
+                  "before, after, arg, forget or gone"),
     { NULL, { NULL }, NULL, 0, RAW_ARGS, NULL }
 };
 
@@ -138,6 +164,7 @@ static void register_hooks(apr_pool_t *p)
                       APR_HOOK_REALLY_LAST);
     ap_hook_process_connection(process_connection, after_ssl, NULL,
                                APR_HOOK_MIDDLE);
+    ap_hook_ssl_var_lookup(ssl_var_lookup, NULL, NULL, APR_HOOK_REALLY_FIRST);
     ap_hook_handler(handler, NULL, NULL, APR_HOOK_MIDDLE);
 }
 

@@ -69,13 +69,15 @@ APLOG_USE_MODULE(tls_ja4);
 typedef struct {
     int engine;
     int export_raw;
+    int export_cipher;
     const char *prefix;         /* NULL: not set */
     apr_size_t max_hello;       /* 0: not set; used in the main server only */
     apr_size_t max_raw;         /* likewise */
 } ja4_server_cfg;
 
 /* Lives in the pool of the main connection. Written while the handshake runs,
- * which is before any request exists, and only read afterwards. */
+ * which is before any request exists, and only read afterwards. The exception
+ * is the cipher: see refresh_cipher(). */
 typedef struct {
     conn_rec *c;
     SSL *ssl;                   /* not for use in request hooks */
@@ -85,6 +87,7 @@ typedef struct {
     const char *ja4;
     const char *raw;
     int raw_oversize;
+    const char *cipher;         /* NULL until known */
     server_rec *vhost;          /* chosen by SNI; NULL until known */
 } ja4_conn;
 
@@ -95,17 +98,18 @@ typedef struct {
 } ja4_req;
 
 static const char *const var_names[] = {
-    "JA4_STATUS", "JA4", "JA4_RAW", "JA4_RAW_OVERSIZE", NULL
+    "JA4_STATUS", "JA4", "JA4_RAW", "JA4_RAW_OVERSIZE", "JA4_CIPHER", NULL
 };
 
 /* Set in post_config, constant while requests are served. */
 static struct {
     int capture;
     int want_raw;
+    int want_cipher;
     apr_size_t max_hello;
     apr_size_t max_raw;
     int ex_idx;
-} ja4_global = { 0, 0, DEFAULT_MAX_HELLO, DEFAULT_MAX_RAW, -1 };
+} ja4_global = { 0, 0, 0, DEFAULT_MAX_HELLO, DEFAULT_MAX_RAW, -1 };
 
 static ja4_server_cfg *server_cfg(server_rec *s)
 {
@@ -244,6 +248,21 @@ found:
     return 1;
 }
 
+/* Ask mod_ssl for the current cipher and keep a copy. Only for the thread of
+ * the main connection. */
+static void update_cipher(ja4_conn *conn, request_rec *r)
+{
+    conn_rec *c = conn->c;
+    const char *now = ap_ssl_var_lookup(r ? r->pool : c->pool,
+                                        r ? r->server : c->base_server, c, r,
+                                        "SSL_CIPHER");
+
+    /* A keep-alive connection must not collect a copy per request. */
+    if (now && *now && (!conn->cipher || strcmp(now, conn->cipher))) {
+        conn->cipher = apr_pstrdup(c->pool, now);
+    }
+}
+
 /* Runs after mod_ssl has done the handshake and before any request is read,
  * in the thread of the main connection. */
 static int ja4_process_connection(conn_rec *c)
@@ -262,6 +281,9 @@ static int ja4_process_connection(conn_rec *c)
     }
     conn->tls = 1;
     conn->vhost = c->base_server;
+    if (ja4_global.want_cipher) {
+        update_cipher(conn, NULL);
+    }
     name = SSL_get_servername(conn->ssl, TLSEXT_NAMETYPE_host_name);
     if (name) {
         arg[0] = (void *)name;
@@ -361,6 +383,35 @@ static server_rec *settings_vhost(request_rec *r)
     return conn && conn->vhost ? conn->vhost : r->server;
 }
 
+/* Call this wherever a renegotiation may have changed the cipher. Streams of
+ * HTTP/2 run in other threads, where httpd may free the SSL object during the
+ * lookup. They use the copy as it is: they cannot renegotiate. */
+static void refresh_cipher(request_rec *r)
+{
+    ja4_conn *conn;
+
+    if (ja4_global.want_cipher && !r->connection->master
+        && (conn = conn_of(r)) != NULL) {
+        update_cipher(conn, r);
+    }
+}
+
+/* NULL if unknown. */
+static const char *cipher_of(request_rec *r, ja4_conn *conn)
+{
+    const char *cipher;
+
+    if (conn) {
+        return conn->cipher;
+    }
+    if (r->connection->master) {
+        return NULL;
+    }
+    cipher = ap_ssl_var_lookup(r->pool, r->server, r->connection, r,
+                               "SSL_CIPHER");
+    return cipher && *cipher ? cipher : NULL;
+}
+
 static void set_var(request_rec *r, const ja4_server_cfg *cfg,
                     const char *name, const char *value)
 {
@@ -390,6 +441,7 @@ static const ja4_server_cfg *sync_request(request_rec *r)
     const ja4_server_cfg *cfg, *old;
     ja4_req *req;
     ja4_conn *conn;
+    const char *cipher;
 
     if (!ja4_global.capture) {
         return NULL;
@@ -413,6 +465,9 @@ static const ja4_server_cfg *sync_request(request_rec *r)
 
     unset_vars(r, cfg);
     conn = conn_of(r);
+    if (cfg->export_cipher && (cipher = cipher_of(r, conn)) != NULL) {
+        set_var(r, cfg, "JA4_CIPHER", cipher);
+    }
     if (!conn) {
         set_var(r, cfg, "JA4_STATUS", "missing");
         return old;
@@ -435,6 +490,7 @@ static const ja4_server_cfg *sync_request(request_rec *r)
 static void ja4_pre_read_request(request_rec *r, conn_rec *c)
 {
     (void)c;
+    refresh_cipher(r);
     sync_request(r);
 }
 
@@ -446,6 +502,7 @@ static int ja4_post_read_request(request_rec *r)
     if (!ja4_global.capture) {
         return DECLINED;
     }
+    refresh_cipher(r);          /* for internal redirects */
     if (!r->prev) {
         req_of(r)->vhost_final = 1;
     }
@@ -474,6 +531,14 @@ static int ja4_post_read_request(request_rec *r)
     return DECLINED;
 }
 
+/* This request may have renegotiated. httpd's own handler, which comes next, may
+ * switch to HTTP/2; from then on, nothing updates the copy. */
+static int ja4_handler(request_rec *r)
+{
+    refresh_cipher(r);
+    return DECLINED;
+}
+
 /* A request refused between the choice of its vhost and post_read_request gets
  * here, unless it has an ErrorDocument: then ja4_post_read_request() corrects
  * it while handling the redirected request. */
@@ -495,6 +560,7 @@ static void *create_server_cfg(apr_pool_t *p, server_rec *s)
     (void)s;
     cfg->engine = UNSET;
     cfg->export_raw = UNSET;
+    cfg->export_cipher = UNSET;
     return cfg;
 }
 
@@ -506,6 +572,8 @@ static void *merge_server_cfg(apr_pool_t *p, void *basev, void *addv)
     cfg->engine = add->engine != UNSET ? add->engine : base->engine;
     cfg->export_raw = add->export_raw != UNSET ? add->export_raw
                                                : base->export_raw;
+    cfg->export_cipher = add->export_cipher != UNSET ? add->export_cipher
+                                                     : base->export_cipher;
     cfg->prefix = add->prefix ? add->prefix : base->prefix;
     return cfg;
 }
@@ -521,6 +589,13 @@ static const char *set_export_raw(cmd_parms *cmd, void *dummy, int flag)
 {
     (void)dummy;
     server_cfg(cmd->server)->export_raw = flag;
+    return NULL;
+}
+
+static const char *set_export_cipher(cmd_parms *cmd, void *dummy, int flag)
+{
+    (void)dummy;
+    server_cfg(cmd->server)->export_cipher = flag;
     return NULL;
 }
 
@@ -601,6 +676,8 @@ static const command_rec ja4_cmds[] = {
                  "On to export the JA4 fingerprint of TLS clients"),
     AP_INIT_FLAG("JA4ExportRaw", set_export_raw, NULL, RSRC_CONF,
                  "On to export the raw fingerprint as well"),
+    AP_INIT_FLAG("JA4ExportCipher", set_export_cipher, NULL, RSRC_CONF,
+                 "On to export the negotiated cipher suite as well"),
     AP_INIT_RAW_ARGS("JA4VarPrefix", set_prefix, NULL, RSRC_CONF,
                      "Prefix of all variable and note names"),
     AP_INIT_TAKE1("JA4MaxHelloSize", set_max_hello, NULL, RSRC_CONF,
@@ -651,6 +728,7 @@ static int ja4_post_config(apr_pool_t *pconf, apr_pool_t *plog,
     (void)ptemp;
     ja4_global.capture = 0;
     ja4_global.want_raw = 0;
+    ja4_global.want_cipher = 0;
     ja4_global.max_hello = cfg->max_hello ? cfg->max_hello : DEFAULT_MAX_HELLO;
     ja4_global.max_raw = cfg->max_raw ? cfg->max_raw : DEFAULT_MAX_RAW;
 
@@ -658,12 +736,14 @@ static int ja4_post_config(apr_pool_t *pconf, apr_pool_t *plog,
         cfg = server_cfg(s);
         cfg->engine = cfg->engine == 1;
         cfg->export_raw = cfg->export_raw == 1;
+        cfg->export_cipher = cfg->export_cipher == 1;
         if (!cfg->prefix) {
             cfg->prefix = "";
         }
         if (cfg->engine) {
             ja4_global.capture = 1;
             ja4_global.want_raw |= cfg->export_raw;
+            ja4_global.want_cipher |= cfg->export_cipher;
         }
     }
     if (ja4_global.capture && ja4_global.ex_idx < 0) {
@@ -695,6 +775,7 @@ static void register_hooks(apr_pool_t *p)
     ap_hook_pre_read_request(ja4_pre_read_request, NULL, NULL, JA4_HOOK_FIRST);
     ap_hook_post_read_request(ja4_post_read_request, NULL, NULL,
                               JA4_HOOK_FIRST);
+    ap_hook_handler(ja4_handler, NULL, NULL, JA4_HOOK_FIRST);
     ap_hook_insert_error_filter(ja4_insert_error_filter, NULL, NULL,
                                 JA4_HOOK_FIRST);
 }

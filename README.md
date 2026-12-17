@@ -171,13 +171,13 @@ SecRule ENV:JA4 "@pmFromFile ja4-deny.data" \
     "id:10003,phase:1,deny,status:403,log,msg:'Listed JA4: %{ENV.JA4}'"
 ```
 
-Compare the fingerprint with what the client says about itself. Browsers offer
-ALPN, so `00` in its place does not fit a browser's `User-Agent`:
+Compare the fingerprint with what the client says about itself. Current browsers offer
+ALPN and HTT/2, so `00` or `h1` in the ALPN slot in the JA4 fingerprint does not fit a browser's `User-Agent`:
 
 ```apache
-SecRule REQUEST_HEADERS:User-Agent "@rx (?:Chrome|Firefox)/" \
-    "id:10004,phase:1,pass,log,msg:'Browser without ALPN: %{ENV.JA4}',chain"
-    SecRule ENV:JA4 "@rx ^t[0-9s][0-9][di][0-9]{4}00_"
+SecRule REQUEST_HEADERS:User-Agent "@rx (?:Chrome|Firefox|Safari)/" \
+    "id:10004,phase:1,pass,log,msg:'Browser without h2 ALPN: %{ENV.JA4}',chain"
+    SecRule ENV:JA4 "@rx ^t[0-9s][0-9][di][0-9]{4}(?:00|h1)_"
 ```
 
 Log clients that use RSA key exchange, which has no forward secrecy. This needs

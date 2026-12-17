@@ -1,0 +1,14 @@
+/build/
+/.libs/
+*.o
+*.lo
+*.la
+*.slo
+*.so
+__pycache__/
+/configure
+/configure~
+/config.mk
+/config.log
+/config.status
+/autom4te.cache/

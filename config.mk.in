@@ -1,0 +1,8 @@
+# Written by configure, included by the Makefile.
+CC       = @CC@
+APXS     = @APXS@
+CLANG    = @CLANG@
+PYTHON   = @PYTHON@
+CPPFLAGS = @CPPFLAGS@
+CFLAGS   = @CFLAGS@
+LDFLAGS  = @LDFLAGS@

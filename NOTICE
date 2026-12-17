@@ -1,0 +1,10 @@
+mod_tls_ja4
+Copyright 2026 Digitalwave Hungary Ltd.
+
+This product implements the JA4 TLS client fingerprinting method created by
+FoxIO (https://github.com/FoxIO-LLC/ja4). JA4 is licensed by FoxIO under the
+BSD 3-Clause licence:
+https://github.com/FoxIO-LLC/ja4/blob/main/LICENSE-JA4
+
+JA4 is a trademark of FoxIO. This project is not affiliated with, endorsed by
+or sponsored by FoxIO.

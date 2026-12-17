@@ -1,0 +1,40 @@
+# Copyright 2026 Digitalwave Hungary Ltd.
+# Author: Ervin Hegedus <airween@digitalwave.hu>
+# SPDX-License-Identifier: Apache-2.0
+name: CI
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # sid follows the latest httpd 2.4.x
+        image: ["debian:12", "debian:13", "debian:sid", "ubuntu:24.04"]
+    container: ${{ matrix.image }}
+    steps:
+      - name: Install packages
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends apache2 apache2-dev \
+            libapache2-mod-security2 libssl-dev openssl gcc libc6-dev make \
+            python3 curl ca-certificates git passwd autoconf
+          # with its recommendations, which include the libFuzzer runtime
+          apt-get install -y clang
+      - uses: actions/checkout@v4
+      - name: Build and test as an ordinary user
+        run: |
+          useradd -m tester
+          chown -R tester .
+          # without configure first
+          su tester -c 'make WARN="-Wall -Wextra -Werror" && make clean'
+          su tester -c 'autoreconf -fi -Wall,error && ./configure'
+          su tester -c 'make WARN="-Wall -Wextra -Werror"'
+          su tester -c 'make check WARN="-Wall -Wextra -Werror"'
+          su tester -c 'make integration-asan WARN="-Wall -Wextra -Werror"'
+      - name: Short fuzz run
+        run: su tester -c 'make fuzz FUZZ_TIME=60'

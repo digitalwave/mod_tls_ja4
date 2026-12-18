@@ -171,21 +171,47 @@ SecRule ENV:JA4 "@pmFromFile ja4-deny.data" \
     "id:10003,phase:1,deny,status:403,log,msg:'Listed JA4: %{ENV.JA4}'"
 ```
 
-Compare the fingerprint with what the client says about itself. Current browsers offer
-ALPN and HTT/2, so `00` or `h1` in the ALPN slot in the JA4 fingerprint does not fit a browser's `User-Agent`:
+Compare the fingerprint with what the client says about itself. Browsers offer
+ALPN, so `00` in the ALPN slot in the JA4 fingerprint does not fit a browser's `User-Agent`:
 
 ```apache
 SecRule REQUEST_HEADERS:User-Agent "@rx (?:Chrome|Firefox|Safari)/" \
-    "id:10004,phase:1,pass,log,msg:'Browser without h2 ALPN: %{ENV.JA4}',chain"
-    SecRule ENV:JA4 "@rx ^t[0-9s][0-9][di][0-9]{4}(?:00|h1)_"
+    "id:10004,phase:1,pass,log,msg:'Browser without ALPN: %{ENV.JA4}',chain"
+    SecRule ENV:JA4 "@rx ^t[0-9s][0-9][di][0-9]{4}00_"
 ```
+
+Compare the fingerprint with what the client says about itself. Modern browsers offer
+HTTP/2 ALPN, so `h1` in the ALPN slot in the JA4 fingerprint does not fit a browser's `User-Agent`
+above certain browser versions. The browser versions we are checking are Chrome (including Edge,
+Opera and other Chromium browsers), Chrome on iOS, Firefox and Firefox on iOS: version 100 
+(2022) or later. Safari: version 15 (2021) or later. This is read from the Version/ token,
+because Safari’s own Safari/605.1.15 number is the WebKit build, not the browser version. 
+Android WebView sends Version/4.0, so its Chrome/ token is what gets checked.
+This rule is kept separarte from the previous rule but it may also be ok to check `00` and
+`h1` together, but there are chances for false positives with older inspection proxies between
+the client and the server or non-standard devices with hardcoded User-Agents.
+
+```apache
+SecRule REQUEST_HEADERS:User-Agent "@rx (?:Chrome|CriOS|Firefox|FxiOS)/[1-9][0-9]{2,}\.|Version/(?:1[5-9]|[2-9][0-9])(?:\.[0-9]+)* (?:Mobile/[^ ]+ )?Safari/" \
+    "id:10005,phase:1,pass,log,msg:'Modern Browser without h2 ALPN: %{ENV.JA4}',chain"
+    SecRule ENV:JA4 "@rx ^t[0-9s][0-9][di][0-9]{4}h1_"
+```
+
+Compare the fingerprint with what the client says about itself. Browsers offer
+TLS 1.3 since 2018. The browser version is not checked here, because tools often copy 
+old User-Agents. There is a chance for false positives with devices that cannot 
+be updated (iOS < 12.2, Android 4.x, old smart TVs and consoles).
+
+SecRule REQUEST_HEADERS:User-Agent "@rx (?:Chrome|Firefox|Safari)/" \
+    "id:10006,phase:1,pass,log,msg:'Browser User-Agent without TLS 1.3',chain"
+    SecRule ENV:JA4 "@rx ^t(?:1[0-2]|s3)"
 
 Log clients that use RSA key exchange, which has no forward secrecy. This needs
 `JA4ExportCipher On`, and a server that still accepts such ciphers:
 
 ```apache
 SecRule ENV:JA4_CIPHER "@rx ^(?:AES|ARIA|CAMELLIA)" \
-    "id:10005,phase:1,pass,log,msg:'RSA key exchange: %{ENV.JA4_CIPHER}'"
+    "id:10007,phase:1,pass,log,msg:'RSA key exchange: %{ENV.JA4_CIPHER}'"
 ```
 
 Before you block anything:

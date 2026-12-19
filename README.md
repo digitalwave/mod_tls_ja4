@@ -180,16 +180,19 @@ SecRule REQUEST_HEADERS:User-Agent "@rx (?:Chrome|Firefox|Safari)/" \
     SecRule ENV:JA4 "@rx ^t[0-9s][0-9][di][0-9]{4}00_"
 ```
 
-Compare the fingerprint with what the client says about itself. Modern browsers offer
-HTTP/2 ALPN, so `h1` in the ALPN slot in the JA4 fingerprint does not fit a browser's `User-Agent`
-above certain browser versions. The browser versions we are checking are Chrome (including Edge,
-Opera and other Chromium browsers), Chrome on iOS, Firefox and Firefox on iOS: version 100 
-(2022) or later. Safari: version 15 (2021) or later. This is read from the Version/ token,
-because Safari’s own Safari/605.1.15 number is the WebKit build, not the browser version. 
-Android WebView sends Version/4.0, so its Chrome/ token is what gets checked.
-This rule is kept separate from the previous rule but it may also be ok to check `00` and
-`h1` together, but there are chances for false positives with older inspection proxies between
-the client and the server or non-standard devices with hardcoded User-Agents.
+Compare the fingerprint with what the client says about itself. Modern browsers
+offer HTTP/2 ALPN, so `h1` in the ALPN slot in the JA4 fingerprint does not fit
+a browser's `User-Agent` above certain browser versions. The browser versions
+we are checking are Chrome (including Edge, Opera and other Chromium browsers),
+Chrome on iOS, Firefox and Firefox on iOS: version 100 (2022) or later. Safari:
+version 15 (2021) or later. This is read from the Version/ token, because
+Safari’s own Safari/605.1.15 number is the WebKit build, not the browser
+version.  Android WebView sends Version/4.0, so its Chrome/ token is what gets
+checked.  It may be ok to check `00` and `h1` together, but they are kept
+separate as example. The reason being with `h1` there are likely more false
+positives: older inspection proxies between the client and the server,
+enterprise polcies enforcing HTTP/1.1 etc. Review the logs before you enforce
+this rule with a `deny`.
 
 ```apache
 SecRule REQUEST_HEADERS:User-Agent "@rx (?:Chrome|CriOS|Firefox|FxiOS)/[1-9][0-9]{2,}\.|Version/(?:1[5-9]|[2-9][0-9])(?:\.[0-9]+)* (?:Mobile/[^ ]+ )?Safari/" \
@@ -198,9 +201,10 @@ SecRule REQUEST_HEADERS:User-Agent "@rx (?:Chrome|CriOS|Firefox|FxiOS)/[1-9][0-9
 ```
 
 Compare the fingerprint with what the client says about itself. Browsers offer
-TLS 1.3 since 2018. The browser version is not checked here, because tools often copy 
-old User-Agents. There is a chance for false positives with devices that cannot 
-be updated (iOS < 12.2, Android 4.x, old smart TVs and consoles).
+TLS 1.3 since 2018 (2019 in the case of Safari). The browser version is not
+checked here, because tools often copy old User-Agents. There is a chance for
+false positives with devices that cannot be updated (iOS < 12.2, Android 4.x,
+old smart TVs and consoles).
 
 ```apache
 SecRule REQUEST_HEADERS:User-Agent "@rx (?:Chrome|Firefox|Safari)/" \

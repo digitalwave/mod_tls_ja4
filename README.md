@@ -202,10 +202,11 @@ TLS 1.3 since 2018. The browser version is not checked here, because tools often
 old User-Agents. There is a chance for false positives with devices that cannot 
 be updated (iOS < 12.2, Android 4.x, old smart TVs and consoles).
 
+```apache
 SecRule REQUEST_HEADERS:User-Agent "@rx (?:Chrome|Firefox|Safari)/" \
     "id:10006,phase:1,pass,log,msg:'Browser User-Agent without TLS 1.3',chain"
     SecRule ENV:JA4 "@rx ^t(?:1[0-2]|s3)"
-
+```
 Log clients that use RSA key exchange, which has no forward secrecy. This needs
 `JA4ExportCipher On`, and a server that still accepts such ciphers:
 

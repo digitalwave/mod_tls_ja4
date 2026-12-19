@@ -210,7 +210,7 @@ old smart TVs and consoles).
 ```apache
 SecRule REQUEST_HEADERS:User-Agent "@rx (?:Chrome|Firefox|Safari)/" \
     "id:10006,phase:1,pass,log,msg:'Browser User-Agent without TLS 1.3: %{ENV.JA4}',chain"
-    SecRule ENV:JA4 "@rx ^t(?:1[0-2]|s[3]|00)"
+    SecRule ENV:JA4 "@rx ^t(?:1[0-2]|s[23]|00)"
 ```
 
 Log clients that use RSA key exchange, which has no forward secrecy. This needs

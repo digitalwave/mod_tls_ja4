@@ -187,7 +187,7 @@ Opera and other Chromium browsers), Chrome on iOS, Firefox and Firefox on iOS: v
 (2022) or later. Safari: version 15 (2021) or later. This is read from the Version/ token,
 because Safari’s own Safari/605.1.15 number is the WebKit build, not the browser version. 
 Android WebView sends Version/4.0, so its Chrome/ token is what gets checked.
-This rule is kept separarte from the previous rule but it may also be ok to check `00` and
+This rule is kept separate from the previous rule but it may also be ok to check `00` and
 `h1` together, but there are chances for false positives with older inspection proxies between
 the client and the server or non-standard devices with hardcoded User-Agents.
 
